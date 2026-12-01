@@ -256,7 +256,7 @@ auth.onAuthStateChanged(u => {
   unsubs.push(base.collection('cards').onSnapshot(s => { cardList = s.docs.map(d => ({id:d.id, ...d.data()})); renderFin(); }));
   setTimeout(flushQueue, 2000);
   setTimeout(() => { if (navigator.onLine) loadGcal(); }, 1500);
-  if (new URLSearchParams(location.search).get('gravar') === '1') setTimeout(() => { if (!rec) toggleMic(); }, 700);
+  if (new URLSearchParams(location.search).get('gravar') === '1') setTimeout(() => { if (!recWant) toggleMic(); }, 700);
 });
 
 // ---------- Abas ----------
@@ -290,35 +290,67 @@ function addMsg(role, text) {
 const setStatus = t => { $('status').textContent = t || ''; };
 
 // ---------- Ditado (microfone do navegador, sem OpenAI) ----------
-let rec = null;
+let rec = null, recWant = false, recBase = '';
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-function toggleMic() {
-  if (busy) return;
-  if (rec) { try { rec.stop(); } catch (e) {} return; }
-  if (!SR) { setStatus('Este navegador não tem ditado. Use o microfone do teclado.'); $('txt').focus(); return; }
-  unlockSpeech();
+// Estilo WhatsApp: toque no microfone para começar, toque de novo para enviar.
+// Pausas na fala NÃO enviam: se o navegador encerrar sozinho, o ditado recomeça.
+function micText(e) {
+  const parts = [];
+  for (let i = 0; i < e.results.length; i++) {
+    const t = (e.results[i][0].transcript || '').trim(); if (!t) continue;
+    const last = parts[parts.length - 1];
+    if (last && t.toLowerCase().startsWith(last.toLowerCase())) parts[parts.length - 1] = t; // Android repete frases acumuladas
+    else parts.push(t);
+  }
+  return parts.join(' ');
+}
+function startRec() {
   const r = new SR();
-  rec = r; r.lang = 'pt-BR'; r.interimResults = true; r.continuous = false;
+  rec = r; r.lang = 'pt-BR'; r.interimResults = true; r.continuous = true;
   let err = '';
-  r.onresult = e => { let t = ''; for (let i = 0; i < e.results.length; i++) t += e.results[i][0].transcript; $('txt').value = t; };
+  r.onresult = e => { $('txt').value = (recBase + micText(e)).trim(); $('txt').scrollLeft = $('txt').scrollWidth; };
   r.onerror = e => { err = e.error || ''; };
   r.onend = () => {
-    rec = null; $('mic').classList.remove('rec'); $('mic').textContent = '🎙'; setStatus('');
-    if (err && err !== 'no-speech' && err !== 'aborted') {
-      setStatus(err === 'not-allowed' || err === 'service-not-allowed' ? 'Permita microfone e ditado nos ajustes, ou use o microfone do teclado.'
-        : err === 'network' ? 'O ditado precisa de internet. Digite, use o microfone do teclado ou o botão ＋.' : 'Erro no ditado: ' + err);
-      $('txt').focus(); return;
+    rec = null;
+    const fatal = err && err !== 'no-speech' && err !== 'aborted';
+    if (recWant && !fatal) {                       // o navegador parou sozinho (pausa longa): continua gravando
+      recBase = $('txt').value.trim() ? $('txt').value.trim() + ' ' : '';
+      setTimeout(() => { if (recWant && !rec) { try { startRec(); } catch (e) { endMic(''); } } }, 150);
+      return;
     }
-    const t = $('txt').value.trim();
-    if (t) { $('txt').value = ''; ask({text:t}); } else setStatus('Não ouvi nada. Toque e fale.');
+    endMic(fatal ? err : '');
   };
-  try { r.start(); $('mic').classList.add('rec'); $('mic').textContent = '⏹'; setStatus('Ouvindo... fale (envia sozinho ao parar)'); }
-  catch (e) { rec = null; setStatus('Não consegui iniciar o microfone.'); }
+  r.start();
+}
+function endMic(err) {
+  recWant = false; rec = null;
+  $('mic').classList.remove('rec'); $('mic').textContent = '🎙'; setStatus('');
+  if (err) {
+    setStatus(err === 'not-allowed' || err === 'service-not-allowed' ? 'Permita microfone e ditado nos ajustes, ou use o microfone do teclado.'
+      : err === 'network' ? 'O ditado precisa de internet. O texto ficou na barra: envie ou use o botão ＋.' : 'Erro no ditado: ' + err);
+    $('txt').focus(); return;
+  }
+  const t = $('txt').value.trim();
+  if (t) { $('txt').value = ''; ask({text:t}); } else setStatus('Não ouvi nada. Toque e fale.');
+}
+function stopMic() {
+  if (!recWant) return;
+  recWant = false;                                  // o onend vai enviar o que foi dito
+  if (rec) { try { rec.stop(); } catch (e) { endMic(''); } } else endMic('');
+}
+function toggleMic() {
+  if (busy) return;
+  if (recWant) { stopMic(); return; }
+  if (!SR) { setStatus('Este navegador não tem ditado. Use o microfone do teclado.'); $('txt').focus(); return; }
+  unlockSpeech();
+  recWant = true; recBase = $('txt').value.trim() ? $('txt').value.trim() + ' ' : '';
+  try { startRec(); $('mic').classList.add('rec'); $('mic').textContent = '⏹'; setStatus('Gravando... fale à vontade e toque no ⏹ para enviar'); }
+  catch (e) { recWant = false; rec = null; setStatus('Não consegui iniciar o microfone.'); }
 }
 $('mic').onclick = toggleMic;
 $('send').onclick = sendText;
 $('txt').addEventListener('keydown', e => { if (e.key === 'Enter') sendText(); });
-function sendText() { const t = $('txt').value.trim(); if (!t || busy) return; $('txt').value = ''; ask({text:t}); }
+function sendText() { if (recWant) { stopMic(); return; } const t = $('txt').value.trim(); if (!t || busy) return; $('txt').value = ''; ask({text:t}); }
 
 // ---------- Contexto para a IA ----------
 function summarize(list) {
